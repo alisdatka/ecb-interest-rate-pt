@@ -21,7 +21,8 @@ from src.analysis import (
     calculate_pass_through,
     compare_distributed_lag_models,
     select_best_models,
-    calculate_dynamic_pass_through
+    calculate_dynamic_pass_through,
+    evaluate_model_diagnostics
 )
 
 
@@ -64,38 +65,43 @@ def load_dashboard_data():
     return ecb_df, bank_df
 
 
+
 # ------------------------------------------------------------
-# Calculate dynamic pass-through results
+# Calculate and cache all dynamic model results
 # ------------------------------------------------------------
 
 @st.cache_data(ttl=3600)
-def load_dynamic_results():
+def load_model_results():
     """
-    Calculate model-implied dynamic interest rate responses.
+    Estimate distributed-lag models once and return
+    dynamic responses and model diagnostics.
 
     Returns
     -------
-    pd.DataFrame
-        Dynamic pass-through results for all
-        country-product combinations.
+    tuple
+        dynamic_df:
+            Model-implied cumulative responses.
+
+        model_info:
+            Selected model metrics and residual diagnostics.
     """
 
-    #Load interest rate data
+    # Step 1: Load ECB and bank interest rate data
     ecb_df, bank_df = load_dashboard_data()
 
-    #Prepare monthly data
+    # Step 2: Prepare monthly data
     monthly_df = prepare_monthly_data(
         ecb_df=ecb_df,
         bank_df=bank_df
     )
 
-    #Prepare model-ready data
+    # Step 3: Create model-ready dataset
     model_ready = prepare_model_data(
         merged_df=monthly_df,
         max_lag=12
     )
 
-    #Compare distributed-lag models
+    # Step 4: Estimate candidate models
     comparison_df, fitted_models = (
         compare_distributed_lag_models(
             df=model_ready,
@@ -103,21 +109,42 @@ def load_dynamic_results():
         )
     )
 
-    #Select preferred models using BIC
+    # Step 5: Select preferred models using BIC
     best_models_df = select_best_models(
         comparison_df=comparison_df
     )
 
-    #Calculate dynamic responses
+    # Step 6: Calculate dynamic responses
     dynamic_df = calculate_dynamic_pass_through(
         best_models_df=best_models_df,
         fitted_models=fitted_models,
         horizon=12
     )
 
-    return dynamic_df
+    # Step 7: Evaluate residual diagnostics
+    diagnostics_df = evaluate_model_diagnostics(
+        best_models_df=best_models_df,
+        fitted_models=fitted_models
+    )
 
+    # Step 8: Combine model metrics and diagnostics
+    model_info = best_models_df.merge(
+        diagnostics_df[
+            [
+                "country",
+                "product",
+                "durbin_watson",
+                "ljung_box_p6",
+                "ljung_box_p12",
+                "no_significant_autocorrelation"
+            ]
+        ],
+        on=["country", "product"],
+        how="left",
+        validate="one_to_one"
+    )
 
+    return dynamic_df, model_info
 
 # ------------------------------------------------------------
 #Configure Streamlit page
@@ -705,7 +732,7 @@ elif page == "Country Comparison":
 #Dynamic Interest Rate Pass-Through
 # ============================================================
 elif page == "Dynamic Pass-Through":
-#st.divider()
+
     st.header("Dynamic Interest Rate Pass-Through")
 
     st.markdown(
@@ -764,7 +791,8 @@ elif page == "Dynamic Pass-Through":
     # ------------------------------------------------------------
 
     try:
-        dynamic_data = load_dynamic_results()
+        dynamic_data, model_info = load_model_results()
+
 
     except Exception as error:
         st.error("Unable to calculate dynamic pass-through.")
@@ -814,19 +842,61 @@ elif page == "Dynamic Pass-Through":
             marker_size=8
         )
 
-        fig_dynamic.add_hline(
-            y=100,
-            line_dash="dash",
-            line_color="gray",
-            annotation_text="100% Reference"
-        )
 
+            # --------------------------------------------------------
+        # Improve dynamic chart readability
+        # --------------------------------------------------------
+
+        # Determine minimum and maximum cumulative responses
+        y_min = selected_dynamic[
+            "cumulative_pass_through_pct"
+        ].min()
+
+        y_max = selected_dynamic[
+            "cumulative_pass_through_pct"
+        ].max()
+
+        # Include zero in the visible range
+        y_min = min(y_min, 0)
+        y_max = max(y_max, 0)
+
+        # Add padding around the data
+        y_range = y_max - y_min
+
+        # Handle constant values
+        padding = max(y_range * 0.15, 1.0)
+
+        # Configure chart layout
         fig_dynamic.update_layout(
             template="plotly_white",
             height=500,
-            xaxis=dict(dtick=1),
-            hovermode="x unified"
+            hovermode="x unified",
+
+            xaxis=dict(
+                title="Months After ECB Rate Change",
+                dtick=1
+            ),
+
+            yaxis=dict(
+                title="Cumulative Pass-Through (%)",
+                range=[
+                    y_min - padding,
+                    y_max + padding
+                ],
+                zeroline=True,
+                zerolinecolor="gray",
+                zerolinewidth=1
+            ),
+
+            margin=dict(
+                l=60,
+                r=30,
+                t=80,
+                b=60
+            )
         )
+
+        
 
         st.plotly_chart(
             fig_dynamic,
@@ -868,7 +938,80 @@ elif page == "Dynamic Pass-Through":
             "one-percentage-point ECB rate change. "
         )
 
+        # ----------------------------------------------------
+        # Display model information and diagnostics
+        # ----------------------------------------------------
 
+        with st.expander("Model Information & Diagnostics"):
+
+
+            # Select the current country-product combination
+            selected_model = model_info[
+                (model_info["country"] == dynamic_country) &
+                (model_info["product"] == dynamic_product)
+            ]
+
+            if selected_model.empty:
+
+                st.warning("No model information available.")
+
+            else:
+
+                model_row = selected_model.iloc[0]
+
+                # Display model metrics
+                col1, col2, col3 = st.columns(3)
+
+                with col1:
+                    st.metric(
+                        "Selected ECB Lags",
+                        int(model_row["max_lag"])
+                    )
+
+                with col2:
+                    st.metric(
+                        "Adjusted R²",
+                        f"{model_row['adjusted_r2']:.3f}"
+                    )
+
+                with col3:
+                    st.metric(
+                        "BIC",
+                        f"{model_row['bic']:.2f}"
+                    )
+
+                # Display residual diagnostics
+                st.subheader("Residual Diagnostics")
+
+                st.write(
+                    "Durbin-Watson:",
+                    round(model_row["durbin_watson"], 3)
+                )
+
+                st.write(
+                    "Ljung-Box p-value (Lag 6):",
+                    round(model_row["ljung_box_p6"], 4)
+                )
+
+                st.write(
+                    "Ljung-Box p-value (Lag 12):",
+                    round(model_row["ljung_box_p12"], 4)
+                )
+
+                # Display diagnostic interpretation
+                if model_row["no_significant_autocorrelation"]:
+
+                    st.success(
+                        "No statistically significant residual "
+                        "autocorrelation detected at the tested lags."
+                    )
+
+                else:
+
+                    st.warning(
+                        "Residual autocorrelation detected. "
+                        "Interpret this model with additional caution."
+                    )
 
 
 # ------------------------------------------------------------
