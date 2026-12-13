@@ -1,5 +1,217 @@
 import pandas as pd
 
+def prepare_monthly_data(ecb_df, bank_df):
+    """
+    Prepare and merge monthly ECB and bank interest rate data.
+
+    Parameters
+    ----------
+    ecb_df : pd.DataFrame
+        ECB deposit facility rate observations.
+
+    bank_df : pd.DataFrame
+        Monthly bank interest rate observations.
+
+    Returns
+    -------
+    pd.DataFrame
+        Combined monthly interest rate data.
+    """
+
+    # --------------------------------------------------------
+    #Prepare ECB policy rate data
+    # --------------------------------------------------------
+
+    # Create a copy to avoid modifying original data
+    ecb = ecb_df.copy()
+
+    # Sort ECB observations chronologically
+    ecb = ecb.sort_values("date")
+
+    # Use observation date as index
+    ecb = ecb.set_index("date")
+
+    # Create monthly dates
+    monthly_dates = pd.date_range(
+        start=ecb.index.min() + pd.offsets.MonthEnd(0),
+        end=bank_df["date"].max() + pd.offsets.MonthEnd(0),
+        freq="ME"
+    )
+
+    # Forward-fill ECB policy rates to month-end dates
+    ecb_monthly = (
+        ecb[["rate"]]
+        .reindex(ecb.index.union(monthly_dates))
+        .sort_index()
+        .ffill()
+        .loc[monthly_dates]
+    )
+
+    # Rename ECB interest rate column
+    ecb_monthly = ecb_monthly.rename(
+        columns={"rate": "ecb_rate"}
+    )
+
+    # Convert index back to a column
+    ecb_monthly = ecb_monthly.reset_index()
+
+    # Rename date column
+    ecb_monthly = ecb_monthly.rename(
+        columns={"index": "date"}
+    )
+
+    # Create monthly period identifier
+    ecb_monthly["month"] = (
+        ecb_monthly["date"].dt.to_period("M")
+    )
+
+    # --------------------------------------------------------
+    # Prepare bank interest rate data
+    # --------------------------------------------------------
+
+    # Create a copy
+    bank_monthly = bank_df.copy()
+
+    # Create monthly period identifier
+    bank_monthly["month"] = (
+        bank_monthly["date"].dt.to_period("M")
+    )
+
+    # --------------------------------------------------------
+    #Merge ECB and bank interest rates
+    # --------------------------------------------------------
+
+    merged = pd.merge(
+        bank_monthly,
+        ecb_monthly[["month", "ecb_rate"]],
+        on="month",
+        how="left",
+        validate="many_to_one"
+    )
+
+    return merged
+
+#----------------------------------------------------------------------------------------------------------------------
+
+def prepare_model_data(
+    merged_df: pd.DataFrame,
+    max_lag: int = 12
+) -> pd.DataFrame:
+    """
+    Prepare monthly interest rate changes and ECB lag features
+    for distributed-lag regression models.
+
+    Parameters
+    ----------
+    merged_df : pd.DataFrame
+        Combined monthly ECB and bank interest rate data.
+
+    max_lag : int
+        Maximum number of monthly ECB lags.
+
+    Returns
+    -------
+    pd.DataFrame
+        Model-ready dataset containing monthly changes
+        and lagged ECB interest rate changes.
+    """
+
+    # --------------------------------------------------------
+    # Validate input
+    # --------------------------------------------------------
+
+    if max_lag < 0:
+        raise ValueError("max_lag must be non-negative.")
+
+    # Create a copy to preserve the original DataFrame
+    df = merged_df.copy()
+
+    # Sort observations chronologically
+    df = df.sort_values(
+        ["country", "product", "month"]
+    )
+
+    # --------------------------------------------------------
+    # Calculate monthly bank rate changes
+    # --------------------------------------------------------
+
+    # Calculate differences separately for each combination
+    df["bank_change"] = (
+        df.groupby(["country", "product"])["rate"]
+        .diff()
+    )
+
+    # --------------------------------------------------------
+    #Calculate monthly ECB rate changes
+    # --------------------------------------------------------
+
+    # Extract one ECB observation per month
+    ecb = (
+        df[["month", "ecb_rate"]]
+        .drop_duplicates(subset=["month"])
+        .sort_values("month")
+        .reset_index(drop=True)
+    )
+
+    # Calculate monthly ECB interest rate changes
+    ecb["ecb_change"] = ecb["ecb_rate"].diff()
+
+    # --------------------------------------------------------
+    #Create ECB lag features
+    # --------------------------------------------------------
+
+    for lag in range(max_lag + 1):
+
+        ecb[f"ecb_lag_{lag}"] = (
+            ecb["ecb_change"].shift(lag)
+        )
+
+    # --------------------------------------------------------
+    #Merge ECB lag features with bank data
+    # --------------------------------------------------------
+
+    lag_columns = [
+        f"ecb_lag_{lag}"
+        for lag in range(max_lag + 1)
+    ]
+
+    df = df.merge(
+        ecb[["month"] + lag_columns],
+        on="month",
+        how="left",
+        validate="many_to_one"
+    )
+
+    # --------------------------------------------------------
+    #Remove incomplete model observations
+    # --------------------------------------------------------
+
+    required_columns = [
+        "bank_change"
+    ] + lag_columns
+
+    model_ready = df.dropna(
+        subset=required_columns
+    ).copy()
+
+    # Reset index
+    model_ready = model_ready.reset_index(drop=True)
+
+    return model_ready
+
+#----------------------------------------------------------------------------------
+
+
+
+
+
+
+
+
+
+
+
+
 
 def calculate_pass_through(df, start_month, end_month):
     """
