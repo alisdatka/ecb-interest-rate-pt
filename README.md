@@ -137,3 +137,8 @@ The results suggest that the estimated adjustment occurs mainly during the first
 | `Dockerfile` | Docker image configuration |
 | `docker-compose.yml` | Container configuration |
 | `requirements.txt` | Python dependencies |
+
+
+## 8. AI Assistance
+This project was developed with the assistance of AI tools, including Microsoft Copilot and DeepSeek.
+These tools were used to support coding, debugging, documentation, and the exploration of technical solutions.
