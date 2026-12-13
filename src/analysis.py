@@ -1,4 +1,11 @@
 import pandas as pd
+import statsmodels.api as sm
+from statsmodels.stats.diagnostic import acorr_ljungbox
+from statsmodels.stats.stattools import durbin_watson
+import numpy as np
+
+
+
 
 def prepare_monthly_data(ecb_df, bank_df):
     """
@@ -6,16 +13,13 @@ def prepare_monthly_data(ecb_df, bank_df):
 
     Parameters
     ----------
-    ecb_df : pd.DataFrame
-        ECB deposit facility rate observations.
+    ecb_df : pd.DataFrame ->  ECB deposit facility rate observations.
 
-    bank_df : pd.DataFrame
-        Monthly bank interest rate observations.
+    bank_df : pd.DataFrame -> Monthly bank interest rate observations.
 
     Returns
     -------
-    pd.DataFrame
-        Combined monthly interest rate data.
+    pd.DataFrame:Combined monthly interest rate data.
     """
 
     # --------------------------------------------------------
@@ -103,17 +107,13 @@ def prepare_model_data(
 
     Parameters
     ----------
-    merged_df : pd.DataFrame
-        Combined monthly ECB and bank interest rate data.
+    merged_df : pd.DataFrame-> Combined monthly ECB and bank interest rate data.
 
-    max_lag : int
-        Maximum number of monthly ECB lags.
+    max_lag : int-> Maximum number of monthly ECB lags.
 
     Returns
     -------
-    pd.DataFrame
-        Model-ready dataset containing monthly changes
-        and lagged ECB interest rate changes.
+    pd.DataFrame:Model-ready dataset containing monthly changes and lagged ECB interest rate changes.
     """
 
     # --------------------------------------------------------
@@ -139,6 +139,16 @@ def prepare_model_data(
     df["bank_change"] = (
         df.groupby(["country", "product"])["rate"]
         .diff()
+    )
+
+    # --------------------------------------------------------
+    # Create autoregressive bank rate change feature
+    # --------------------------------------------------------
+
+    # Previous month's bank interest rate change
+    df["bank_change_lag_1"] = (
+        df.groupby(["country", "product"])["bank_change"]
+        .shift(1)
     )
 
     # --------------------------------------------------------
@@ -187,7 +197,8 @@ def prepare_model_data(
     # --------------------------------------------------------
 
     required_columns = [
-        "bank_change"
+        "bank_change",
+        "bank_change_lag_1"
     ] + lag_columns
 
     model_ready = df.dropna(
@@ -202,6 +213,561 @@ def prepare_model_data(
 #----------------------------------------------------------------------------------
 
 
+def fit_extended_distributed_lag(
+    df: pd.DataFrame,
+    max_lag: int
+):
+    """
+    Estimate an autoregressive distributed-lag model.
+
+    The model explains monthly bank interest rate changes
+    using:
+    - Previous month's bank rate change
+    - Current ECB interest rate change
+    - Lagged ECB interest rate changes
+
+    Parameters
+    ----------
+    df : pd.DataFrame-> Model-ready data for one country-product combination.
+
+    max_lag : int-> Maximum number of ECB lags.
+
+    Returns
+    -------
+    statsmodels regression result
+        Fitted regression model.
+    """
+
+    # --------------------------------------------------------
+    # Validate lag specification
+    # --------------------------------------------------------
+
+    if max_lag < 0:
+        raise ValueError("max_lag must be non-negative.")
+
+    # --------------------------------------------------------
+    # Define explanatory variables
+    # --------------------------------------------------------
+
+    # Current and lagged ECB rate changes
+    ecb_features = [
+        f"ecb_lag_{lag}"
+        for lag in range(max_lag + 1)
+    ]
+
+    # Include previous month's bank rate change
+    features = [
+        "bank_change_lag_1"
+    ] + ecb_features
+
+    # --------------------------------------------------------
+    # Prepare regression data
+    # --------------------------------------------------------
+
+    # Select explanatory variables
+    X = df[features].copy()
+
+    # Add intercept
+    X = sm.add_constant(
+        X,
+        has_constant="add"
+    )
+
+    # Select dependent variable
+    y = df["bank_change"]
+
+    # --------------------------------------------------------
+    # Estimate regression
+    # --------------------------------------------------------
+
+    model = sm.OLS(y, X).fit()
+
+    return model
+
+#-------------------------------------------------------------------------------------------
+
+
+
+#----------------------------------------------------------------------------------------------------
+def compare_distributed_lag_models(
+    df: pd.DataFrame,
+    lag_options=(3, 6, 9, 12)
+):
+    """
+    Compare autoregressive distributed-lag models.
+
+    For each country-product combination, several
+    ECB lag specifications are estimated.
+
+    Parameters
+    ----------
+    df : pd.DataFrame
+        Model-ready dataset containing:
+        - country
+        - product
+        - bank_change
+        - bank_change_lag_1
+        - ECB lag features
+
+    lag_options : Maximum ECB lag lengths to compare.
+
+    Returns
+    -------
+    comparison_df : pd.DataFrame
+        Model evaluation metrics.
+
+    fitted_models : dict
+        Fitted regression models indexed by
+        (country, product, max_lag).
+    """
+
+    # Store evaluation results
+    results = []
+
+    # Store fitted models
+    fitted_models = {}
+
+    # Group observations by country and product
+    for (country, product), group in df.groupby(
+        ["country", "product"]
+    ):
+
+        # Sort observations chronologically
+        group = group.sort_values("month")
+
+        # Estimate models with different lag lengths
+        for lag in lag_options:
+
+            # Fit regression model
+            model = fit_extended_distributed_lag(
+                df=group,
+                max_lag=lag
+            )
+
+            # Store fitted model
+            fitted_models[(country, product, lag)] = model
+
+            # Store evaluation metrics
+            results.append({
+                "country": country,
+                "product": product,
+                "max_lag": lag,
+                "n_observations": int(model.nobs),
+                "aic": model.aic,
+                "bic": model.bic,
+                "adjusted_r2": model.rsquared_adj
+            })
+
+    # Convert results into a DataFrame
+    comparison_df = pd.DataFrame(results)
+
+    # Sort results
+    comparison_df = comparison_df.sort_values(
+        ["country", "product", "max_lag"]
+    ).reset_index(drop=True)
+
+    return comparison_df, fitted_models
+#----------------------------------------------------------------------------
+
+
+
+#---------------------------------------------------------------------------
+def select_best_models(
+    comparison_df: pd.DataFrame
+) -> pd.DataFrame:
+    """
+    Select the preferred distributed-lag model
+    for each country-product combination using BIC.
+
+    Parameters
+    ----------
+    comparison_df : pd.DataFrame
+        Model comparison results containing:
+        - country
+        - product
+        - max_lag
+        - aic
+        - bic
+        - adjusted_r2
+        - n_observations
+
+    Returns
+    -------
+    pd.DataFrame-> Preferred model specification for each country-product combination.
+    """
+
+    # --------------------------------------------------------
+    #Validate input data
+    # --------------------------------------------------------
+
+    required_columns = [
+        "country",
+        "product",
+        "max_lag",
+        "bic"
+    ]
+
+    # Check whether all required columns exist
+    missing_columns = [
+        column
+        for column in required_columns
+        if column not in comparison_df.columns
+    ]
+
+    if missing_columns:
+        raise ValueError(
+            f"Missing required columns: {missing_columns}"
+        )
+
+    # Check for missing BIC values
+    if comparison_df["bic"].isna().any():
+        raise ValueError(
+            "Model comparison contains missing BIC values."
+        )
+
+    # --------------------------------------------------------
+    #Sort models by BIC
+    # --------------------------------------------------------
+
+    sorted_models = comparison_df.sort_values(
+        ["country", "product", "bic", "max_lag"]
+    )
+
+    # --------------------------------------------------------
+    #Select lowest-BIC model
+    # --------------------------------------------------------
+
+    best_models = (
+        sorted_models
+        .groupby(["country", "product"], as_index=False)
+        .first()
+    )
+
+    # --------------------------------------------------------
+    #Sort and reset index
+    # --------------------------------------------------------
+
+    best_models = best_models.sort_values(
+        ["country", "product"]
+    ).reset_index(drop=True)
+
+    return best_models
+#-------------------------------------------------------------------------------------
+
+
+
+#------------------------------------------------------------------------------------
+def evaluate_model_diagnostics(
+    best_models_df: pd.DataFrame,
+    fitted_models: dict,
+    alpha: float = 0.05
+) -> pd.DataFrame:
+    """
+    Evaluate residual autocorrelation for preferred models.
+
+    Parameters
+    ----------
+    best_models_df : pd.DataFrame: Preferred model specifications selected using BIC.
+
+    fitted_models : dict
+        Fitted regression models indexed by:
+        (country, product, max_lag).
+
+    alpha : float
+        Significance level for Ljung-Box tests.
+
+    Returns
+    -------
+    pd.DataFrame
+        Residual diagnostic results for each
+        country-product combination.
+    """
+
+    # Store diagnostic results
+    results = []
+
+    # Loop through preferred models
+    for row in best_models_df.itertuples(index=False):
+
+        # Extract model identifiers
+        country = row.country
+        product = row.product
+        max_lag = int(row.max_lag)
+
+        # Retrieve fitted model
+        model = fitted_models[
+            (country, product, max_lag)
+        ]
+
+        # Extract residuals
+        residuals = model.resid
+
+        # Calculate Durbin-Watson statistic
+        dw_stat = durbin_watson(residuals)
+
+        # Perform Ljung-Box tests
+        ljung_box = acorr_ljungbox(
+            residuals,
+            lags=[6, 12],
+            return_df=True
+        )
+
+        # Extract p-values
+        p_value_6 = ljung_box.loc[6, "lb_pvalue"]
+        p_value_12 = ljung_box.loc[12, "lb_pvalue"]
+
+        # Check residual autocorrelation
+        no_significant_autocorrelation = (
+            (p_value_6 >= alpha) and
+            (p_value_12 >= alpha)
+        )
+
+        # Store diagnostic results
+        results.append({
+            "country": country,
+            "product": product,
+            "max_lag": max_lag,
+            "durbin_watson": dw_stat,
+            "ljung_box_p6": p_value_6,
+            "ljung_box_p12": p_value_12,
+            "no_significant_autocorrelation":
+                no_significant_autocorrelation
+        })
+
+    # Convert results to DataFrame
+    diagnostics_df = pd.DataFrame(results)
+
+    # Sort results
+    diagnostics_df = diagnostics_df.sort_values(
+        ["country", "product"]
+    ).reset_index(drop=True)
+
+    return diagnostics_df
+#----------------------------------------------------------------------------------
+
+
+#-----------------------------------------------------------------------------------
+def calculate_long_run_pass_through(
+    best_models_df: pd.DataFrame,
+    fitted_models: dict
+) -> pd.DataFrame:
+    """
+    Calculate theoretical long-run cumulative pass-through.
+
+    Parameters
+    ----------
+    best_models_df : pd.DataFrame
+        Preferred model specifications selected using BIC.
+
+    fitted_models : dict
+        Fitted regression models indexed by:
+        (country, product, max_lag).
+
+    Returns
+    -------
+    pd.DataFrame
+        Long-run cumulative pass-through estimates
+        for each country-product combination.
+    """
+
+    # Store calculation results
+    results = []
+
+    # Loop through all preferred models
+    for row in best_models_df.itertuples(index=False):
+
+        # Extract model identifiers
+        country = row.country
+        product = row.product
+        max_lag = int(row.max_lag)
+
+        # Retrieve fitted model
+        model = fitted_models[
+            (country, product, max_lag)
+        ]
+
+        # Extract autoregressive coefficient
+        phi = float(
+            model.params["bank_change_lag_1"]
+        )
+
+        # Extract ECB lag coefficients
+        beta_coefficients = [
+            float(model.params[f"ecb_lag_{lag}"])
+            for lag in range(max_lag + 1)
+        ]
+
+        # Calculate sum of ECB coefficients
+        beta_sum = sum(beta_coefficients)
+
+        # Check stability
+        is_stable = abs(phi) < 1
+
+        # Calculate long-run response
+        if is_stable:
+
+            long_run_response = beta_sum / (1 - phi)
+
+            long_run_pass_through_pct = (
+                long_run_response * 100
+            )
+
+        else:
+
+            # Do not calculate long-run response
+            # for unstable autoregressive dynamics
+            long_run_pass_through_pct = np.nan
+
+        # Store results
+        results.append({
+            "country": country,
+            "product": product,
+            "max_lag": max_lag,
+            "phi": phi,
+            "beta_sum": beta_sum,
+            "is_stable": is_stable,
+            "long_run_pass_through_pct":
+                long_run_pass_through_pct
+        })
+
+    # Convert results to DataFrame
+    long_run_df = pd.DataFrame(results)
+
+    # Sort results
+    long_run_df = long_run_df.sort_values(
+        ["country", "product"]
+    ).reset_index(drop=True)
+
+    return long_run_df
+#-------------------------------------------------------------------------
+
+
+
+#------------------------------------------------------------------------------
+def calculate_dynamic_pass_through(
+    best_models_df: pd.DataFrame,
+    fitted_models: dict,
+    horizon: int = 12
+) -> pd.DataFrame:
+    """
+    Simulate dynamic ECB interest rate pass-through.
+
+    For each selected autoregressive distributed-lag model,
+    calculate the monthly and cumulative response to a
+    hypothetical one-percentage-point ECB rate change.
+
+    Parameters
+    ----------
+    best_models_df : pd.DataFrame
+        Preferred model specifications selected using BIC.
+
+    fitted_models : dict
+        Fitted regression models indexed by:
+        (country, product, max_lag).
+
+    horizon : int
+        Final simulation month, starting at month zero.
+
+    Returns
+    -------
+    pd.DataFrame
+        Monthly and cumulative model-implied responses.
+    """
+
+    # Validate simulation horizon
+    if not isinstance(horizon, int) or horizon < 0:
+        raise ValueError(
+            "horizon must be a non-negative integer."
+        )
+
+    # Store simulated responses
+    results = []
+
+    # Loop through preferred models
+    for row in best_models_df.itertuples(index=False):
+
+        # Extract model identifiers
+        country = row.country
+        product = row.product
+        max_lag = int(row.max_lag)
+
+        # Retrieve fitted regression model
+        model = fitted_models[
+            (country, product, max_lag)
+        ]
+
+        # Extract autoregressive coefficient
+        phi = float(
+            model.params["bank_change_lag_1"]
+        )
+
+        # Skip models with unstable autoregressive dynamics
+        if not np.isfinite(phi) or abs(phi) >= 1:
+            continue
+
+        # Extract ECB lag coefficients
+        beta = [
+            float(model.params[f"ecb_lag_{lag}"])
+            for lag in range(max_lag + 1)
+        ]
+
+        # Initialize previous and cumulative responses
+        previous_response = 0.0
+        cumulative_response = 0.0
+
+        # Simulate monthly responses
+        for month in range(horizon + 1):
+
+            # Direct ECB contribution in the current month
+            direct_effect = (
+                beta[month]
+                if month < len(beta)
+                else 0.0
+            )
+
+            # Include autoregressive propagation
+            monthly_response = (
+                direct_effect + phi * previous_response
+            )
+
+            # Update cumulative response
+            cumulative_response += monthly_response
+
+            # Store simulation results
+            results.append({
+                "country": country,
+                "product": product,
+                "max_lag": max_lag,
+                "month": month,
+                "monthly_response": monthly_response,
+                "cumulative_pass_through_pct":
+                    cumulative_response * 100
+            })
+
+            # Update previous response
+            previous_response = monthly_response
+
+    # Convert results into a DataFrame
+    dynamic_df = pd.DataFrame(
+        results,
+        columns=[
+            "country",
+            "product",
+            "max_lag",
+            "month",
+            "monthly_response",
+            "cumulative_pass_through_pct"
+        ]
+    )
+
+    # Sort observations
+    if not dynamic_df.empty:
+        dynamic_df = dynamic_df.sort_values(
+            ["country", "product", "month"]
+        ).reset_index(drop=True)
+
+    return dynamic_df
+#-----------------------------------------------------------------------
 
 
 
@@ -212,6 +778,7 @@ def prepare_model_data(
 
 
 
+#----------------------------------------------------------------------------------
 
 def calculate_pass_through(df, start_month, end_month):
     """
@@ -228,8 +795,7 @@ def calculate_pass_through(df, start_month, end_month):
 
     Returns
     -------
-    pd.DataFrame
-        Pass-through results by country and product.
+    pd.DataFrame: Pass-through results by country and product.
     """
 
     start = pd.Period(start_month, freq="M")
