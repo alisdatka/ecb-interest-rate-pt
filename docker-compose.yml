@@ -1,0 +1,16 @@
+services:
+  streamlit:
+    build:
+      context: .
+      dockerfile: Dockerfile
+
+    container_name: ecb-dashboard
+
+    ports:
+      - "8501:8501"
+
+    volumes:
+      # Mount local SQLite database directory
+      - ./data:/app/data
+
+    restart: unless-stopped
