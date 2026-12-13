@@ -3,7 +3,64 @@ import statsmodels.api as sm
 from statsmodels.stats.diagnostic import acorr_ljungbox
 from statsmodels.stats.stattools import durbin_watson
 import numpy as np
+import sqlite3
+from src.database import DB_PATH
 
+
+def load_ecb_rates() -> pd.DataFrame:
+    """
+    Load ECB deposit facility rates from SQLite.
+
+    Returns
+    -------
+    pd.DataFrame
+        ECB policy rate observations with columns:
+        date, rate, series.
+    """
+
+    # Open SQLite connection
+    with sqlite3.connect(DB_PATH) as connection:
+
+        # Read ECB policy rates
+        df = pd.read_sql_query(
+            """
+            SELECT date, rate, series
+            FROM ecb_rates
+            ORDER BY date
+            """,
+            connection,
+            parse_dates=["date"]
+        )
+
+    return df
+
+
+def load_bank_rates() -> pd.DataFrame:
+    """
+    Load retail bank interest rates from SQLite.
+
+    Returns
+    -------
+    pd.DataFrame
+        Bank interest rate observations with columns:
+        date, rate, country, product.
+    """
+
+    # Open SQLite connection
+    with sqlite3.connect(DB_PATH) as connection:
+
+        # Read bank interest rates
+        df = pd.read_sql_query(
+            """
+            SELECT date, rate, country, product
+            FROM bank_rates
+            ORDER BY country, product, date
+            """,
+            connection,
+            parse_dates=["date"]
+        )
+
+    return df
 
 
 
