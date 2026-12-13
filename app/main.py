@@ -13,7 +13,10 @@ import sys
 from pathlib import Path
 import pandas as pd
 import plotly.express as px
-from src.analysis import prepare_monthly_data
+from src.analysis import (
+    prepare_monthly_data,
+    calculate_pass_through
+)
 
 
 
@@ -74,7 +77,7 @@ st.set_page_config(
 # Display dashboard title
 # ------------------------------------------------------------
 
-st.title("ECB Interest Rate Pass-Through Dashboard")
+st.title("ECB Interest Rate Pass-Through")
 
 st.markdown(
     """
@@ -321,11 +324,216 @@ elif page == "Country Comparison":
 
     st.header("Country Comparison")
 
-    st.info(
-        "Cross-country interest rate pass-through "
-        "results will be displayed here."
+    st.markdown(
+        """
+        Compare how strongly ECB interest rate changes
+        were transmitted to retail bank interest rates
+        across European countries.
+        """
     )
 
+    # --------------------------------------------------------
+    #Define analysis periods
+    # --------------------------------------------------------
+
+    periods = {
+        "Tightening (2022–2023)": {
+            "start": "2022-06",
+            "end": "2023-09"
+        },
+        "Easing (2023–2025)": {
+            "start": "2023-09",
+            "end": "2025-06"
+        }
+    }
+
+    # --------------------------------------------------------
+    #Define country and product labels
+    # --------------------------------------------------------
+
+    country_names = {
+        "DE": "Germany",
+        "FR": "France",
+        "IT": "Italy",
+        "ES": "Spain",
+        "NL": "Netherlands",
+        "U2": "Euro Area"
+    }
+
+    product_names = {
+        "mortgage": "Mortgage Loans",
+        "overnight_deposit": "Overnight Deposits",
+        "term_deposit": "Term Deposits"
+    }
+
+    # --------------------------------------------------------
+    #Create interactive filters
+    # --------------------------------------------------------
+
+    col1, col2 = st.columns(2)
+
+    with col1:
+        selected_period = st.selectbox(
+            "Select ECB Policy Phase",
+            options=list(periods.keys())
+        )
+
+    with col2:
+        selected_product = st.selectbox(
+            "Select Banking Product",
+            options=list(product_names.keys()),
+            format_func=lambda x: product_names[x]
+        )
+
+    # --------------------------------------------------------
+    #Prepare monthly data
+    # --------------------------------------------------------
+
+    monthly_df = prepare_monthly_data(
+        ecb_df=ecb_df,
+        bank_df=bank_df
+    )
+
+    # --------------------------------------------------------
+    #Calculate historical pass-through
+    # --------------------------------------------------------
+
+    start_month = periods[selected_period]["start"]
+    end_month = periods[selected_period]["end"]
+
+    pass_through_df = calculate_pass_through(
+        df=monthly_df,
+        start_month=start_month,
+        end_month=end_month
+    )
+
+    # --------------------------------------------------------
+    #Filter selected banking product
+    # --------------------------------------------------------
+
+    filtered_df = pass_through_df[
+        pass_through_df["product"] == selected_product
+    ].copy()
+
+    # Add readable country names
+    filtered_df["country_name"] = (
+        filtered_df["country"].map(country_names)
+    )
+
+    # --------------------------------------------------------
+    #Create interactive bar chart
+    # --------------------------------------------------------
+
+    fig = px.bar(
+        filtered_df,
+
+        x="country_name",
+        y="pass_through_pct",
+
+        color="country_name",
+
+        text="pass_through_pct",
+
+        title=(
+            f"ECB Pass-Through: "
+            f"{product_names[selected_product]} "
+            f"- {selected_period}"
+        ),
+
+        labels={
+            "country_name": "Country",
+            "pass_through_pct": "Pass-Through (%)"
+        },
+
+        category_orders={
+            "country_name": [
+                "Germany",
+                "France",
+                "Italy",
+                "Spain",
+                "Netherlands",
+                "Euro Area"
+            ]
+        }
+    )
+
+    # Display percentage labels
+    fig.update_traces(
+        texttemplate="%{text:.1f}%",
+        textposition="outside"
+    )
+
+    # Add reference line for 100% pass-through
+    fig.add_hline(
+        y=100,
+        line_dash="dash",
+        line_color="gray",
+        annotation_text="100% Reference"
+    )
+
+    # Improve chart layout
+    fig.update_layout(
+        template="plotly_white",
+        height=550,
+        showlegend=False,
+
+        xaxis_title="Country",
+        yaxis_title="Pass-Through (%)",
+
+        margin=dict(
+            l=60,
+            r=40,
+            t=90,
+            b=70
+        )
+    )
+
+    # Display chart
+    st.plotly_chart(
+        fig,
+        width="stretch"
+    )
+
+    # --------------------------------------------------------
+    #Display results table
+    # --------------------------------------------------------
+
+    st.subheader("Pass-Through Results")
+
+    st.dataframe(
+        filtered_df[
+            [
+                "country_name",
+                "bank_change_pp",
+                "ecb_change_pp",
+                "pass_through_pct"
+            ]
+        ].rename(
+            columns={
+                "country_name": "Country",
+                "bank_change_pp": "Bank Rate Change (pp)",
+                "ecb_change_pp": "ECB Rate Change (pp)",
+                "pass_through_pct": "Pass-Through (%)"
+            }
+        ).round(2),
+        hide_index=True
+    )
+
+    # --------------------------------------------------------
+    #Explain the calculation
+    # --------------------------------------------------------
+
+    st.info(
+        "Pass-Through (%) = "
+        "(Change in Bank Rate / Change in ECB Rate) × 100. "
+        "The calculation compares the beginning and end "
+        "of the selected policy phase."
+    )
+
+    st.caption(
+        "This is a descriptive measure of historical "
+        "interest rate changes, not a causal estimate."
+    )
 
 # ------------------------------------------------------------
 #Display data source
