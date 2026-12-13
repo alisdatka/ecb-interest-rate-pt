@@ -14,10 +14,15 @@ from pathlib import Path
 import pandas as pd
 import plotly.express as px
 from src.analysis import (
+    load_ecb_rates,
+    load_bank_rates,
     prepare_monthly_data,
-    calculate_pass_through
+    prepare_model_data,
+    calculate_pass_through,
+    compare_distributed_lag_models,
+    select_best_models,
+    calculate_dynamic_pass_through
 )
-
 
 
 
@@ -59,6 +64,58 @@ def load_dashboard_data():
     return ecb_df, bank_df
 
 
+# ------------------------------------------------------------
+# Calculate dynamic pass-through results
+# ------------------------------------------------------------
+
+@st.cache_data(ttl=3600)
+def load_dynamic_results():
+    """
+    Calculate model-implied dynamic interest rate responses.
+
+    Returns
+    -------
+    pd.DataFrame
+        Dynamic pass-through results for all
+        country-product combinations.
+    """
+
+    #Load interest rate data
+    ecb_df, bank_df = load_dashboard_data()
+
+    #Prepare monthly data
+    monthly_df = prepare_monthly_data(
+        ecb_df=ecb_df,
+        bank_df=bank_df
+    )
+
+    #Prepare model-ready data
+    model_ready = prepare_model_data(
+        merged_df=monthly_df,
+        max_lag=12
+    )
+
+    #Compare distributed-lag models
+    comparison_df, fitted_models = (
+        compare_distributed_lag_models(
+            df=model_ready,
+            lag_options=(3, 6, 9, 12)
+        )
+    )
+
+    #Select preferred models using BIC
+    best_models_df = select_best_models(
+        comparison_df=comparison_df
+    )
+
+    #Calculate dynamic responses
+    dynamic_df = calculate_dynamic_pass_through(
+        best_models_df=best_models_df,
+        fitted_models=fitted_models,
+        horizon=12
+    )
+
+    return dynamic_df
 
 
 
@@ -151,7 +208,7 @@ st.caption(
 )
 
 # ------------------------------------------------------------
-#Create navigation
+# Dashboard navigation
 # ------------------------------------------------------------
 
 st.sidebar.title("Navigation")
@@ -160,10 +217,11 @@ page = st.sidebar.radio(
     "Select a view",
     [
         "Interest Rate Trends",
-        "Country Comparison"
-    ]
+        "Country Comparison",
+        "Dynamic Pass-Through"
+    ],
+    key="dashboard_navigation"
 )
-
 
 # ------------------------------------------------------------
 #Display selected page
@@ -534,6 +592,284 @@ elif page == "Country Comparison":
         "This is a descriptive measure of historical "
         "interest rate changes, not a causal estimate."
     )
+        # --------------------------------------------------------
+    #Compare all banking products
+    # --------------------------------------------------------
+
+    st.divider()
+
+    st.subheader("Pass-Through Across Banking Products")
+
+    st.markdown(
+        """
+        This chart compares the historical interest rate
+        pass-through across all countries and banking products
+        during the selected ECB policy phase.
+        """
+    )
+
+    # Create a copy of the complete pass-through results
+    all_products_df = pass_through_df.copy()
+
+    # Add readable country names
+    all_products_df["country_name"] = (
+        all_products_df["country"].map(country_names)
+    )
+
+    # Add readable banking product names
+    all_products_df["product_name"] = (
+        all_products_df["product"].map(product_names)
+    )
+
+    # Create grouped bar chart
+    fig_products = px.bar(
+        all_products_df,
+        x="country_name",
+        y="pass_through_pct",
+        color="product_name",
+        barmode="group",
+        text="pass_through_pct",
+
+        title=(
+            f"Interest Rate Pass-Through by Country and Product "
+            f"- {selected_period}"
+        ),
+
+        labels={
+            "country_name": "Country",
+            "pass_through_pct": "Pass-Through (%)",
+            "product_name": "Banking Product"
+        },
+
+        category_orders={
+            "country_name": [
+                "Germany",
+                "France",
+                "Italy",
+                "Spain",
+                "Netherlands",
+                "Euro Area"
+            ],
+            "product_name": [
+                "Mortgage Loans",
+                "Overnight Deposits",
+                "Term Deposits"
+            ]
+        },
+
+        color_discrete_map={
+            "Mortgage Loans": "#2563EB",
+            "Overnight Deposits": "#F97316",
+            "Term Deposits": "#16A34A"
+        }
+    )
+
+    # Display percentage labels
+    fig_products.update_traces(
+        texttemplate="%{text:.1f}%",
+        textposition="outside"
+    )
+
+    # Add reference line
+    fig_products.add_hline(
+        y=100,
+        line_dash="dash",
+        line_color="gray",
+        annotation_text="100% Reference"
+    )
+
+    # Improve layout
+    fig_products.update_layout(
+        template="plotly_white",
+        height=600,
+        legend_title="Banking Product",
+        xaxis_title="Country",
+        yaxis_title="Pass-Through (%)",
+        margin=dict(
+            l=60,
+            r=40,
+            t=90,
+            b=70
+        )
+    )
+
+    # Display chart
+    st.plotly_chart(
+        fig_products,
+        width="stretch"
+    )
+
+#------------------------------------------------------------------
+
+# ============================================================
+#Dynamic Interest Rate Pass-Through
+# ============================================================
+elif page == "Dynamic Pass-Through":
+#st.divider()
+    st.header("Dynamic Interest Rate Pass-Through")
+
+    st.markdown(
+        """
+        Explore how retail bank interest rates respond over time
+        to a hypothetical one-percentage-point ECB rate change.
+
+        The results are based on autoregressive distributed-lag
+        models selected using the Bayesian Information Criterion.
+        """
+        )
+
+        # ------------------------------------------------------------
+        #Define country and product labels
+        # ------------------------------------------------------------
+
+    dynamic_countries = {
+        "DE": "Germany",
+        "FR": "France",
+        "IT": "Italy",
+        "ES": "Spain",
+        "NL": "Netherlands",
+        "U2": "Euro Area"
+    }
+
+    dynamic_products = {
+        "mortgage": "Mortgage Loans",
+        "overnight_deposit": "Overnight Deposits",
+        "term_deposit": "Term Deposits"
+    }
+
+    # ------------------------------------------------------------
+    #Create filters
+    # ------------------------------------------------------------
+
+    col1, col2 = st.columns(2)
+
+    with col1:
+        dynamic_country = st.selectbox(
+            "Select Country for Dynamic Analysis",
+            options=list(dynamic_countries.keys()),
+            format_func=lambda x: dynamic_countries[x],
+            key="dynamic_country"
+        )
+
+    with col2:
+        dynamic_product = st.selectbox(
+            "Select Product for Dynamic Analysis",
+            options=list(dynamic_products.keys()),
+            format_func=lambda x: dynamic_products[x],
+            key="dynamic_product"
+        )
+
+    # ------------------------------------------------------------
+    #Load model results
+    # ------------------------------------------------------------
+
+    try:
+        dynamic_data = load_dynamic_results()
+
+    except Exception as error:
+        st.error("Unable to calculate dynamic pass-through.")
+        st.exception(error)
+        st.stop()
+
+    # ------------------------------------------------------------
+    #Filter selected combination
+    # ------------------------------------------------------------
+
+    selected_dynamic = dynamic_data[
+        (dynamic_data["country"] == dynamic_country) &
+        (dynamic_data["product"] == dynamic_product)
+    ].copy()
+
+    selected_dynamic = selected_dynamic.sort_values("month")
+
+    if selected_dynamic.empty:
+        st.warning("No dynamic model results available.")
+
+    else:
+
+        # --------------------------------------------------------
+        #Create line chart
+        # --------------------------------------------------------
+
+        fig_dynamic = px.line(
+            selected_dynamic,
+            x="month",
+            y="cumulative_pass_through_pct",
+            markers=True,
+            title=(
+                f"Dynamic Pass-Through: "
+                f"{dynamic_countries[dynamic_country]} - "
+                f"{dynamic_products[dynamic_product]}"
+            ),
+            labels={
+                "month": "Months After ECB Rate Change",
+                "cumulative_pass_through_pct":
+                    "Cumulative Pass-Through (%)"
+            }
+        )
+
+        fig_dynamic.update_traces(
+            line_color="#2563EB",
+            line_width=3,
+            marker_size=8
+        )
+
+        fig_dynamic.add_hline(
+            y=100,
+            line_dash="dash",
+            line_color="gray",
+            annotation_text="100% Reference"
+        )
+
+        fig_dynamic.update_layout(
+            template="plotly_white",
+            height=500,
+            xaxis=dict(dtick=1),
+            hovermode="x unified"
+        )
+
+        st.plotly_chart(
+            fig_dynamic,
+            width="stretch"
+        )
+
+        # --------------------------------------------------------
+        #Display cumulative responses
+        # --------------------------------------------------------
+
+        st.subheader("Cumulative Response by Horizon")
+
+        metric_cols = st.columns(3)
+
+        for col, month in zip(metric_cols, [3, 6, 12]):
+
+            value = selected_dynamic.loc[
+                selected_dynamic["month"] == month,
+                "cumulative_pass_through_pct"
+            ]
+
+            with col:
+                if not value.empty:
+                    st.metric(
+                        label=f"After {month} Months",
+                        value=f"{value.iloc[0]:.2f}%"
+                    )
+                else:
+                    st.metric(
+                        label=f"After {month} Months",
+                        value="N/A"
+                    )
+
+        # --------------------------------------------------------
+        #Methodological explanation
+        # --------------------------------------------------------
+        st.caption(
+            "Model-implied cumulative response to a hypothetical "
+            "one-percentage-point ECB rate change. "
+        )
+
+
+
 
 # ------------------------------------------------------------
 #Display data source
